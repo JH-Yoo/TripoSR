@@ -182,8 +182,35 @@ for i, image in enumerate(images):
         timer.end("Baking texture")
 
         timer.start("Exporting mesh and texture")
-        xatlas.export(out_mesh_path, meshes[0].vertices[bake_output["vmapping"]], bake_output["indices"], bake_output["uvs"], meshes[0].vertex_normals[bake_output["vmapping"]])
-        Image.fromarray((bake_output["colors"] * 255.0).astype(np.uint8)).transpose(Image.FLIP_TOP_BOTTOM).save(out_texture_path)
+        if args.model_save_format == "glb":
+            # First create OBJ with xatlas (known to work)
+            temp_obj_path = out_mesh_path.replace('.glb', '_temp.obj')
+            xatlas.export(temp_obj_path, meshes[0].vertices[bake_output["vmapping"]], bake_output["indices"], bake_output["uvs"], meshes[0].vertex_normals[bake_output["vmapping"]])
+
+            # Save texture image
+            texture_img = Image.fromarray((bake_output["colors"] * 255.0).astype(np.uint8)).transpose(Image.FLIP_TOP_BOTTOM)
+            texture_img.save(out_texture_path)
+
+            # Load the OBJ back with trimesh and convert to GLB
+            import trimesh
+            mesh_obj = trimesh.load(temp_obj_path)
+
+            # Apply texture
+            material = trimesh.visual.texture.SimpleMaterial(image=texture_img)
+            if hasattr(mesh_obj.visual, 'uv') and mesh_obj.visual.uv is not None:
+                color_visuals = trimesh.visual.TextureVisuals(uv=mesh_obj.visual.uv, material=material)
+                mesh_obj.visual = color_visuals
+
+            # Export as GLB
+            mesh_obj.export(out_mesh_path, file_type='glb')
+
+            # Clean up temp file
+            import os
+            os.remove(temp_obj_path)
+        else:
+            # Use xatlas for OBJ export
+            xatlas.export(out_mesh_path, meshes[0].vertices[bake_output["vmapping"]], bake_output["indices"], bake_output["uvs"], meshes[0].vertex_normals[bake_output["vmapping"]])
+            Image.fromarray((bake_output["colors"] * 255.0).astype(np.uint8)).transpose(Image.FLIP_TOP_BOTTOM).save(out_texture_path)
         timer.end("Exporting mesh and texture")
     else:
         timer.start("Exporting mesh")

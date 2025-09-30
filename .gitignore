@@ -162,3 +162,8 @@ cython_debug/
 # default output directory
 output/
 outputs/
+
+venv39/*
+
+# Claude Code
+.claude/

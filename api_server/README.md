@@ -11,11 +11,10 @@ This directory contains the TripoSR 3D mesh generation API server.
 ## Running the Server
 
 ```bash
-cd api_server
-python api_server.py
+python ./api_server/api_server.py
 ```
 
-The server will start on port 8006 by default.
+The server will start on port 8080 by default.
 
 ## API Endpoints
 

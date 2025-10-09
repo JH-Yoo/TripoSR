@@ -23,6 +23,7 @@ from contextlib import asynccontextmanager
 from pydantic import BaseModel
 import uvicorn
 import aiofiles
+from PIL import Image
 
 # Shared directories and database
 jobs_db: Dict[str, Dict[str, Any]] = {}
@@ -30,14 +31,15 @@ jobs_lock = threading.Lock()
 
 # Use absolute paths relative to TripoSR root directory
 BASE_DIR = Path(__file__).parent.parent
-UPLOAD_DIR = BASE_DIR / "uploads"
-OUTPUT_DIR = BASE_DIR / "results"
+AVATARS_DIR = BASE_DIR / "avatars"  # Unified avatar storage
 JOB_DIR = BASE_DIR / "job_data"
 
 # Create directories
-UPLOAD_DIR.mkdir(exist_ok=True)
-OUTPUT_DIR.mkdir(exist_ok=True)
+AVATARS_DIR.mkdir(exist_ok=True)
 JOB_DIR.mkdir(exist_ok=True)
+
+# Thumbnail settings
+THUMBNAIL_SIZE = (256, 256)
 
 # Job processing queue
 job_queue = queue.Queue()
@@ -100,6 +102,28 @@ def get_cached_status(job_id: str) -> Optional[dict]:
     with status_cache_lock:
         return status_cache.get(job_id, {}).copy() if job_id in status_cache else None
 
+def create_thumbnail(image_path: Path, thumbnail_path: Path):
+    """Create thumbnail from uploaded image"""
+    try:
+        with Image.open(image_path) as img:
+            # Convert RGBA to RGB if needed
+            if img.mode in ('RGBA', 'LA', 'P'):
+                background = Image.new('RGB', img.size, (255, 255, 255))
+                if img.mode == 'P':
+                    img = img.convert('RGBA')
+                background.paste(img, mask=img.split()[-1] if img.mode in ('RGBA', 'LA') else None)
+                img = background
+
+            # Create thumbnail
+            img.thumbnail(THUMBNAIL_SIZE, Image.Resampling.LANCZOS)
+            img.save(thumbnail_path, 'JPEG', quality=85, optimize=True)
+
+        print(f"Created thumbnail: {thumbnail_path}")
+        return True
+    except Exception as e:
+        print(f"Failed to create thumbnail: {e}")
+        return False
+
 def process_job_subprocess(job_id: str, image_path: str, texture_resolution: int = 2048):
     """Process job using subprocess to avoid GIL issues"""
     try:
@@ -110,7 +134,7 @@ def process_job_subprocess(job_id: str, image_path: str, texture_resolution: int
             "job_id": job_id,
             "image_path": image_path,
             "texture_resolution": texture_resolution,
-            "output_dir": str(OUTPUT_DIR / job_id)
+            "output_dir": str(AVATARS_DIR / job_id)
         }
 
         job_file = JOB_DIR / f"{job_id}.json"
@@ -283,6 +307,48 @@ def queue_processor():
 
     print("Queue processor thread shutting down...")
 
+def load_existing_jobs():
+    """Load existing jobs from avatars directory on server startup"""
+    global jobs_db
+
+    print("Loading existing jobs from disk...")
+
+    # Scan avatars directory for completed jobs
+    if AVATARS_DIR.exists():
+        for job_dir in AVATARS_DIR.iterdir():
+            if job_dir.is_dir():
+                job_id = job_dir.name
+                glb_file = job_dir / "mesh.glb"
+
+                if glb_file.exists():
+                    with jobs_lock:
+                        if job_id not in jobs_db:
+                            jobs_db[job_id] = {
+                                "job_id": job_id,
+                                "status": "completed",
+                                "progress": 100,
+                                "message": "Completed (loaded from disk)",
+                                "created_at": datetime.fromtimestamp(glb_file.stat().st_mtime),
+                                "completed_at": datetime.fromtimestamp(glb_file.stat().st_mtime),
+                                "download_url": f"/download/{job_id}/mesh.glb",
+                                "error": None,
+                                "queue_position": None
+                            }
+
+                            # Update cache
+                            update_status_cache(job_id,
+                                status="completed",
+                                progress=100,
+                                message="Completed (loaded from disk)",
+                                created_at=datetime.fromtimestamp(glb_file.stat().st_mtime),
+                                completed_at=datetime.fromtimestamp(glb_file.stat().st_mtime),
+                                download_url=f"/download/{job_id}/mesh.glb"
+                            )
+
+                            print(f"  Loaded completed job: {job_id}")
+
+    print(f"Loaded {len(jobs_db)} existing jobs from disk")
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Lifespan context manager for FastAPI"""
@@ -290,6 +356,9 @@ async def lifespan(app: FastAPI):
 
     # Startup
     print("Starting subprocess-based API server...")
+
+    # Load existing jobs from disk
+    load_existing_jobs()
 
     # Start queue processor thread
     print("Starting queue processor thread...")
@@ -338,7 +407,18 @@ async def generate_mesh(
 
     # Generate unique job ID immediately
     job_id = str(uuid.uuid4())
-    file_path = UPLOAD_DIR / f"{job_id}_{file.filename}"
+
+    # Create job directory
+    job_dir = AVATARS_DIR / job_id
+    job_dir.mkdir(exist_ok=True)
+
+    # Determine file extension
+    original_ext = Path(file.filename).suffix.lower()
+    if not original_ext:
+        original_ext = '.jpg'
+
+    original_path = job_dir / f"original{original_ext}"
+    thumbnail_path = job_dir / "thumbnail.jpg"
 
     # Initialize job record immediately
     job_data_record = {
@@ -362,15 +442,21 @@ async def generate_mesh(
     cache_data = {k: v for k, v in job_data_record.items() if k != 'job_id'}
     update_status_cache(job_id, **cache_data)
 
-    # Save file asynchronously
-    async with aiofiles.open(file_path, 'wb') as f:
+    # Save original file
+    async with aiofiles.open(original_path, 'wb') as f:
         content = await file.read()
         await f.write(content)
+
+    # Create thumbnail in background
+    try:
+        create_thumbnail(original_path, thumbnail_path)
+    except Exception as e:
+        print(f"Failed to create thumbnail for {job_id}: {e}")
 
     # Add to queue
     job_data = {
         "job_id": job_id,
-        "image_path": str(file_path),
+        "image_path": str(original_path),
         "texture_resolution": texture_resolution
     }
     job_queue.put(job_data)
@@ -475,14 +561,16 @@ async def download_result(job_id: str, filename: str):
         if job["status"] != "completed":
             raise HTTPException(status_code=400, detail="Job not completed yet")
 
-    file_path = OUTPUT_DIR / job_id / filename
+    # Only support mesh.glb now
+    file_path = AVATARS_DIR / job_id / "mesh.glb"
+
     if not file_path.exists():
-        raise HTTPException(status_code=404, detail="File not found")
+        raise HTTPException(status_code=404, detail=f"File not found: {filename}")
 
     return FileResponse(
         path=str(file_path),
-        filename=filename,
-        media_type="application/octet-stream"
+        filename="mesh.glb",
+        media_type="model/gltf-binary"
     )
 
 @app.get("/jobs")
@@ -514,16 +602,94 @@ async def delete_job(job_id: str):
         # Delete from database
         del jobs_db[job_id]
 
-    # Delete files
-    upload_files = list(UPLOAD_DIR.glob(f"{job_id}_*"))
-    for f in upload_files:
-        f.unlink(missing_ok=True)
-
-    output_dir = OUTPUT_DIR / job_id
-    if output_dir.exists():
-        shutil.rmtree(output_dir)
+    # Delete job directory
+    job_dir = AVATARS_DIR / job_id
+    if job_dir.exists():
+        shutil.rmtree(job_dir)
 
     return {"message": "Job deleted"}
+
+@app.get("/api/avatar/list")
+async def list_avatars():
+    """List all avatars with thumbnails"""
+    with jobs_lock:
+        avatars = []
+
+        for job_id, job in jobs_db.items():
+            if job["status"] == "completed":
+                job_dir = AVATARS_DIR / job_id
+                glb_file = job_dir / "mesh.glb"
+                thumbnail_file = job_dir / "thumbnail.jpg"
+
+                # Check if files exist
+                if not glb_file.exists():
+                    continue
+
+                file_size = glb_file.stat().st_size
+                created_time = glb_file.stat().st_mtime
+
+                # Thumbnail URL if thumbnail exists
+                thumbnail_url = f"/api/avatar/thumbnail/{job_id}" if thumbnail_file.exists() else None
+
+                avatars.append({
+                    "job_id": job_id,
+                    "thumbnail_url": thumbnail_url,
+                    "created": created_time,
+                    "size": file_size,
+                    "cached": True,
+                    "status": "completed"
+                })
+
+        # Sort by creation time (newest first)
+        avatars.sort(key=lambda x: x["created"], reverse=True)
+
+        return {
+            "avatars": avatars,
+            "total": len(avatars)
+        }
+
+@app.get("/api/avatar/thumbnail/{job_id}")
+async def get_avatar_thumbnail(job_id: str):
+    """Get thumbnail image"""
+    with jobs_lock:
+        if job_id not in jobs_db:
+            raise HTTPException(status_code=404, detail="Job not found")
+
+    # Get thumbnail file
+    thumbnail_path = AVATARS_DIR / job_id / "thumbnail.jpg"
+
+    if not thumbnail_path.exists():
+        raise HTTPException(status_code=404, detail="Thumbnail not found")
+
+    return FileResponse(
+        path=str(thumbnail_path),
+        media_type="image/jpeg",
+        filename=f"{job_id}_thumbnail.jpg"
+    )
+
+@app.post("/api/avatar/generate")
+async def generate_avatar(
+    background_tasks: BackgroundTasks,
+    image: UploadFile = File(...),
+    texture_resolution: int = 2048
+):
+    """Generate avatar (alias for /generate endpoint for web client compatibility)"""
+    return await generate_mesh(background_tasks, image, texture_resolution)
+
+@app.get("/api/avatar/status/{job_id}")
+async def get_avatar_status(job_id: str):
+    """Get avatar generation status (alias for compatibility)"""
+    return await get_job_status(job_id)
+
+@app.get("/api/avatar/download/{job_id}/{filename}")
+async def download_avatar(job_id: str, filename: str):
+    """Download avatar GLB file (alias for compatibility)"""
+    return await download_result(job_id, filename)
+
+@app.delete("/api/avatar/{job_id}")
+async def delete_avatar(job_id: str):
+    """Delete avatar (alias for compatibility)"""
+    return await delete_job(job_id)
 
 @app.get("/")
 async def root():
@@ -540,6 +706,6 @@ if __name__ == "__main__":
     uvicorn.run(
         "api_server:app",
         host="0.0.0.0",
-        port=8000,
+        port=8007,
         reload=False
     )

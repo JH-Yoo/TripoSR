@@ -167,3 +167,9 @@ venv39/*
 
 # Claude Code
 .claude/
+
+# Runtime/Cache directories (generated data, not needed in git)
+uploads/
+results/
+avatars/
+job_data/
